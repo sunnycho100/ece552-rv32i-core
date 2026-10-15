@@ -1,3 +1,5 @@
+`default_nettype none
+
 module hart #(
     // After reset, the program counter (PC) should be initialized to this
     // address and start executing instructions from there.
@@ -131,7 +133,146 @@ module hart #(
     ,`RVFI_OUTPUTS,
 `endif
 );
-    // Fill in your implementation here.
+
+////////////////Internal signals////////////////////////
+
+// ALU comparison results fed back to the instruction decoder.
+wire lt;
+wire eq;
+
+// Decoder control signals.
+wire sub;
+wire arith;
+wire uns;
+wire alu_imm;
+wire [2:0] op_sel;
+wire mem_read;
+wire mem_write;
+wire mem_src;
+wire u_type;
+wire wen;
+wire jmp_r;
+wire jmp;
+wire add_pc;
+wire PC_src;
+wire is_store;
+wire is_load;
+
+// Instruction format and register addresses.
+wire [5:0] instfmt;
+wire [4:0] rd;
+wire [4:0] rs1;
+wire [4:0] rs2;
+wire [2:0] funct3;
+
+// Register-file, immediate-generator, and ALU data buses.
+wire [31:0] rs1_rdata;
+wire [31:0] rs2_rdata;
+wire [31:0] immediate;
+wire [31:0] alu_op2;
+wire [31:0] alu_result;
+wire [31:0] rd_wdata; // TODO: drive from the writeback mux.
+
+////////////////Interconnect modules/////////////////////
+
+inst_decode decode(
+    .i_inst(i_imem_rdata),
+    .lt(lt),
+    .eq(eq),
+    .sub(sub),
+    .arith(arith),
+    .uns(uns),
+    .alu_imm(alu_imm),
+    .op_sel(op_sel),
+    .mem_read(mem_read),
+    .mem_write(mem_write),
+    .mem_src(mem_src),
+    .u_type(u_type),
+    .wen(wen),
+    .jmp_r(jmp_r),
+    .jmp(jmp),
+    .add_pc(add_pc),
+    .PC_src(PC_src),
+    .instfmt(instfmt),
+    .rd(rd),
+    .rs1(rs1),
+    .rs2(rs2),
+    .funct3(funct3),
+    .is_store(is_store),
+    .is_load(is_load)
+);
+
+/// memory control
+assign o_dmem_ren = mem_read;
+assign o_dmem_wen = mem_write;
+assign o_dmem_addr = alu_result;
+assign o_dmem_wdata = rs2_rdata;
+
+wire [31:0] writeback_data1;
+wire [31:0] writeback_data2;
+wire [31:0] writeback_data3;
+
+assign writeback_data1 = mem_src ? i_dmem_rdata : alu_result;
+assign writeback_data2 = jmp ? next_pc : writeback_data1;
+assign writeback_data3 = u_type ? immediate : writeback_data2;
+assign rd_wdata = add_pc ? next_pc : writeback_data3;
+
+rf regfile(
+    .i_clk(i_clk),
+    .i_rst(i_rst),
+    .i_rs1_raddr(rs1),
+    .o_rs1_rdata(rs1_rdata),
+    .i_rs2_raddr(rs2),
+    .o_rs2_rdata(rs2_rdata),
+    .i_rd_waddr(rd),
+    .i_rd_wdata(rd_wdata),
+    .i_rd_wen(wen)
+);
+
+assign alu_op2 = alu_imm ? immediate : rs2_rdata;
+
+alu alu(
+    .i_opsel(op_sel),
+    .i_sub(sub),
+    .i_unsigned(uns),
+    .i_arith(arith),
+    .i_op1(rs1_rdata),
+    .i_op2(alu_op2),
+    .o_result(alu_result),
+    .o_eq(eq),
+    .o_slt(lt)
+);
+
+
+imm imm_gen(
+    .i_inst(i_imem_rdata),
+    .i_format(instfmt),
+    .o_immediate(immediate)
+);
+
+
+
+  /////////////////    PC   /////////////
+    reg  [31:0] pc;
+    wire [31:0] next_pc;
+
+    // Instruction memory read address
+    assign o_imem_raddr = pc;
+    //branch/jump selection will be added here later
+    assign next_pc = pc + 32'd4;
+
+    // Synchronous active high reset PC
+    always @(posedge i_clk) begin
+        if (i_rst) begin
+            pc <= RESET_ADDR;
+        end
+        else begin
+            pc <= next_pc;
+        end
+    end
+  /////////////////    PC   /////////////
+
+
 endmodule
 
 `default_nettype wire

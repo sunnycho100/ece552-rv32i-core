@@ -14,7 +14,7 @@ module rf #(
     //
     // You are required to implement and test both modes. In project 3 and 4,
     // you will set this to 0, before enabling it in project 5.
-    parameter BYPASS_EN = 0
+    parameter BYPASS_EN = 0 // change to 1 to enable register file bypass
 ) (
     // Global clock.
     input  wire        i_clk,
@@ -37,49 +37,35 @@ module rf #(
     input  wire [ 4:0] i_rd_waddr,
     input  wire [31:0] i_rd_wdata
 );
-    // DECLARE 32 (deep) 32-bit (wide) registers
-    // in order of width (each entry size), and range (how many)
-    reg [31:0] regs [31:0];
+    wire [31:0] registers[31:0]; //32, 32-bit registers
 
-    // read the 2 datas no matter the clock
-    // lowest index register hardwired to zero when accessed
+    //reads always remain active
+    // Forward only an enabled write to the matching nonzero register.
+    assign o_rs1_rdata = ((BYPASS_EN != 0) && i_rd_wen &&
+                         (i_rd_waddr != 5'b0) && (i_rd_waddr == i_rs1_raddr)) ? i_rd_wdata : registers[i_rs1_raddr];
 
-    // compute the condition where bypass changes the outcome
-    wire rs1_bypass = BYPASS_EN && i_rd_wen && (i_rd_waddr == i_rs1_raddr);
-    wire rs2_bypass = BYPASS_EN && i_rd_wen && (i_rd_waddr == i_rs2_raddr);
+    assign o_rs2_rdata = ((BYPASS_EN != 0) && i_rd_wen &&
+                         (i_rd_waddr != 5'b0) && (i_rd_waddr == i_rs2_raddr)) ? i_rd_wdata : registers[i_rs2_raddr];
 
-    // if addr is zero, return x0 (hardwired zero) otherwise
-    assign o_rs1_rdata = !i_rs1_raddr ? 32'b0 :
-                         rs1_bypass   ? i_rd_wdata :
-                                        regs[i_rs1_raddr];
-    assign o_rs2_rdata = !i_rs2_raddr ? 32'b0 :
-                         rs2_bypass   ? i_rd_wdata :
-                                        regs[i_rs2_raddr];
+    assign registers[0] = 32'b0; //hardwire to 0
 
-    genvar i; // loop iterator
+    //write
+    genvar i;
     generate
-        for (i = 1; i < 32; i = i + 1)
-        begin: clear
-            always @(posedge i_clk)
-            begin
-                // synch active high rst
-                if (i_rst)
-                begin
-                    regs[i] <= 32'b0;
-                end
-                // else write 1 register
-                else
-                begin
-                    // if EN = 1 and address is equivalent 
-                    if (i_rd_wen && i_rd_waddr == i)
-                    begin
-                        regs[i] <= i_rd_wdata;
-                    end
-                end
+        for(i = 1; i < 32; i = i + 1) begin
+            localparam [4:0] addr = i;
+            reg [31:0]data;
+
+            always@(posedge i_clk) begin
+                if(i_rst)
+                    data <= 32'b0;
+                else if(i_rd_wen && (i_rd_waddr == addr))
+                    data <= i_rd_wdata;
             end
+
+            assign registers[addr] = data;
         end
     endgenerate
-
 endmodule
 
 `default_nettype wire
