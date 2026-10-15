@@ -26,7 +26,8 @@ module alu (
     output wire        o_eq,
 
     //Set less than result. This is used externally to determine if a branch should be taken.
-    output wire        o_slt );
+    output wire        o_slt
+);
 
     reg [31:0] result;
 

@@ -17,7 +17,7 @@ module imm (
     wire [31:0] imm_s = {{21{i_inst[31]}}, i_inst[30:25], i_inst[11:8], i_inst[7]};
     wire [31:0] imm_b = {{20{i_inst[31]}}, i_inst[7], i_inst[30:25], i_inst[11:8], 1'b0};
     wire [31:0] imm_u = {i_inst[31], i_inst[30:20], i_inst[19:12], 12'b0};
-    wire [31:0] imm_j = {{12{i_inst[30]}}, i_inst[19:12], i_inst[20], i_inst[30:25], i_inst[24:21], 1'b0};
+    wire [31:0] imm_j = {{12{i_inst[31]}}, i_inst[19:12], i_inst[20], i_inst[30:25], i_inst[24:21], 1'b0};
 
     // Instruction format, determined by the instruction decoder based on the
     // opcode. This is one-hot encoded according to the following format:
