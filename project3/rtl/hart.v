@@ -134,145 +134,146 @@ module hart #(
 `endif
 );
 
-////////////////Internal signals////////////////////////
+    // Single cycle: fetch -> decode -> execute -> memory -> writeback, all in
+    // one clock. The only state is the PC (fetch) and the register file (decode).
 
-// ALU comparison results fed back to the instruction decoder.
-wire lt;
-wire eq;
+    // fetch
+    wire [31:0] pc, pc_plus4, next_pc;
 
-// Decoder control signals.
-wire sub;
-wire arith;
-wire uns;
-wire alu_imm;
-wire [2:0] op_sel;
-wire mem_read;
-wire mem_write;
-wire mem_src;
-wire u_type;
-wire wen;
-wire jmp_r;
-wire jmp;
-wire add_pc;
-wire PC_src;
-wire is_store;
-wire is_load;
+    // decode
+    wire [31:0] rs1_data, rs2_data, imm;
+    wire [ 2:0] funct3, opsel;
+    wire [ 1:0] wb_sel;
+    wire [ 5:0] format;
+    wire        reg_write, mem_read, mem_write, branch, jal, jalr;
+    wire        alu_src_b, is_u, halt, illegal, is_r, is_ialu;
+    wire        sub, arith, unsigned_;
 
-// Instruction format and register addresses.
-wire [5:0] instfmt;
-wire [4:0] rd;
-wire [4:0] rs1;
-wire [4:0] rs2;
-wire [2:0] funct3;
+    // execute
+    wire [31:0] alu_result, pc_imm, jalr_target;
+    wire [ 1:0] pc_sel;
 
-// Register-file, immediate-generator, and ALU data buses.
-wire [31:0] rs1_rdata;
-wire [31:0] rs2_rdata;
-wire [31:0] immediate;
-wire [31:0] alu_op2;
-wire [31:0] alu_result;
-wire [31:0] rd_wdata; // TODO: drive from the writeback mux.
+    // memory / writeback / trap
+    wire [31:0] load_data, rd_wdata;
+    wire        mem_misaligned, trap;
 
-////////////////Interconnect modules/////////////////////
+    // A trapping instruction retires without writing registers or memory,
+    // and nothing is written while the hart is held in reset.
+    wire rd_wen = reg_write && !trap && !i_rst;
 
-inst_decode decode(
-    .i_inst(i_imem_rdata),
-    .lt(lt),
-    .eq(eq),
-    .sub(sub),
-    .arith(arith),
-    .uns(uns),
-    .alu_imm(alu_imm),
-    .op_sel(op_sel),
-    .mem_read(mem_read),
-    .mem_write(mem_write),
-    .mem_src(mem_src),
-    .u_type(u_type),
-    .wen(wen),
-    .jmp_r(jmp_r),
-    .jmp(jmp),
-    .add_pc(add_pc),
-    .PC_src(PC_src),
-    .instfmt(instfmt),
-    .rd(rd),
-    .rs1(rs1),
-    .rs2(rs2),
-    .funct3(funct3),
-    .is_store(is_store),
-    .is_load(is_load)
-);
+    fetch #(
+        .RESET_ADDR (RESET_ADDR)
+    ) u_fetch (
+        .i_clk       (i_clk),
+        .i_rst       (i_rst),
+        .pc_sel      (pc_sel),
+        .pc_imm      (pc_imm),
+        .jalr_target (jalr_target),
+        .pc          (pc),
+        .pc_plus4    (pc_plus4),
+        .next_pc     (next_pc)
+    );
 
-/// memory control
-assign o_dmem_ren = mem_read;
-assign o_dmem_wen = mem_write;
-assign o_dmem_addr = alu_result;
-assign o_dmem_wdata = rs2_rdata;
+    decode u_decode (
+        .i_clk     (i_clk),
+        .i_rst     (i_rst),
+        .inst      (i_imem_rdata),
+        .rd_wen    (rd_wen),
+        .rd_wdata  (rd_wdata),
+        .rs1_data  (rs1_data),
+        .rs2_data  (rs2_data),
+        .imm       (imm),
+        .funct3    (funct3),
+        .reg_write (reg_write),
+        .mem_read  (mem_read),
+        .mem_write (mem_write),
+        .wb_sel    (wb_sel),
+        .branch    (branch),
+        .jal       (jal),
+        .jalr      (jalr),
+        .alu_src_b (alu_src_b),
+        .is_u      (is_u),
+        .format    (format),
+        .halt      (halt),
+        .illegal   (illegal),
+        .is_r      (is_r),
+        .is_ialu   (is_ialu),
+        .opsel     (opsel),
+        .sub       (sub),
+        .arith     (arith),
+        .unsigned_ (unsigned_)
+    );
 
-wire [31:0] writeback_data1;
-wire [31:0] writeback_data2;
-wire [31:0] writeback_data3;
+    execute u_execute (
+        .pc          (pc),
+        .rs1_data    (rs1_data),
+        .rs2_data    (rs2_data),
+        .imm         (imm),
+        .alu_src_b   (alu_src_b),
+        .opsel       (opsel),
+        .sub         (sub),
+        .arith       (arith),
+        .unsigned_   (unsigned_),
+        .funct3      (funct3),
+        .branch      (branch),
+        .jal         (jal),
+        .jalr        (jalr),
+        .alu_result  (alu_result),
+        .pc_imm      (pc_imm),
+        .jalr_target (jalr_target),
+        .pc_sel      (pc_sel)
+    );
 
-assign writeback_data1 = mem_src ? i_dmem_rdata : alu_result;
-assign writeback_data2 = jmp ? next_pc : writeback_data1;
-assign writeback_data3 = u_type ? immediate : writeback_data2;
-assign rd_wdata = add_pc ? next_pc : writeback_data3;
+    memory u_memory (
+        .alu_result     (alu_result),
+        .rs2_data       (rs2_data),
+        .funct3         (funct3),
+        .mem_read       (mem_read  && !i_rst),
+        .mem_write      (mem_write && !i_rst),
+        .dmem_rdata     (i_dmem_rdata),
+        .dmem_addr      (o_dmem_addr),
+        .dmem_ren       (o_dmem_ren),
+        .dmem_wen       (o_dmem_wen),
+        .dmem_wdata     (o_dmem_wdata),
+        .dmem_mask      (o_dmem_mask),
+        .mem_misaligned (mem_misaligned),
+        .load_data      (load_data)
+    );
 
-rf regfile(
-    .i_clk(i_clk),
-    .i_rst(i_rst),
-    .i_rs1_raddr(rs1),
-    .o_rs1_rdata(rs1_rdata),
-    .i_rs2_raddr(rs2),
-    .o_rs2_rdata(rs2_rdata),
-    .i_rd_waddr(rd),
-    .i_rd_wdata(rd_wdata),
-    .i_rd_wen(wen)
-);
+    writeback u_writeback (
+        .wb_sel     (wb_sel),
+        .alu_result (alu_result),
+        .load_data  (load_data),
+        .pc_plus4   (pc_plus4),
+        .pc_imm     (pc_imm),
+        .rd_wdata   (rd_wdata)
+    );
 
-assign alu_op2 = alu_imm ? immediate : rs2_rdata;
+    trap u_trap (
+        .illegal        (illegal),
+        .mem_read       (mem_read),
+        .mem_write      (mem_write),
+        .mem_misaligned (mem_misaligned),
+        .pc_sel         (pc_sel),
+        .next_pc1       (next_pc[1]),
+        .trap           (trap)
+    );
 
-alu alu(
-    .i_opsel(op_sel),
-    .i_sub(sub),
-    .i_unsigned(uns),
-    .i_arith(arith),
-    .i_op1(rs1_rdata),
-    .i_op2(alu_op2),
-    .o_result(alu_result),
-    .o_eq(eq),
-    .o_slt(lt)
-);
-
-
-imm imm_gen(
-    .i_inst(i_imem_rdata),
-    .i_format(instfmt),
-    .o_immediate(immediate)
-);
-
-
-
-  /////////////////    PC   /////////////
-    reg  [31:0] pc;
-    wire [31:0] next_pc;
-
-    // Instruction memory read address
     assign o_imem_raddr = pc;
-    //branch/jump selection will be added here later
-    assign next_pc = pc + 32'd4;
 
-    // Synchronous active high reset PC
-    always @(posedge i_clk) begin
-        if (i_rst) begin
-            pc <= RESET_ADDR;
-        end
-        else begin
-            pc <= next_pc;
-        end
-    end
-  /////////////////    PC   /////////////
-
-
+    // retire interface
+    assign o_retire_valid     = !i_rst;
+    assign o_retire_inst      = i_imem_rdata;
+    assign o_retire_trap      = trap;
+    assign o_retire_halt      = halt;
+    assign o_retire_rs1_raddr = i_imem_rdata[19:15];
+    assign o_retire_rs2_raddr = i_imem_rdata[24:20];
+    assign o_retire_rs1_rdata = rs1_data;
+    assign o_retire_rs2_rdata = rs2_data;
+    assign o_retire_rd_waddr  = rd_wen ? i_imem_rdata[11:7] : 5'd0;
+    assign o_retire_rd_wdata  = rd_wdata;
+    assign o_retire_pc        = pc;
+    assign o_retire_next_pc   = next_pc;
 endmodule
 
 `default_nettype wire

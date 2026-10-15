@@ -26,6 +26,7 @@ module decode (
     output wire        is_u,       // lui/auipc: rs1 field holds immediate bits
     output wire [ 5:0] format,     // one-hot {J, U, B, S, I, R}, picks the immediate
     output wire        halt,       // ebreak: stop the program
+    output wire        illegal,    // not a valid RV32I encoding, causes a trap
     output wire        is_r,       // R-type ALU op
     output wire        is_ialu,    // I-type ALU op (addi, slli, and the works)
     output wire [ 2:0] opsel,      // ALU operation (funct3 encoding)
@@ -35,7 +36,7 @@ module decode (
 );
     assign funct3 = inst[14:12];   // shared by alu_ctrl and later stages
 
-    // opcode -> datapath control signals
+    // opcode -> datapath control signals, flags illegal encodings
 
     control u_control (
         .inst      (inst),
@@ -50,6 +51,7 @@ module decode (
         .is_u      (is_u),
         .format    (format),
         .halt      (halt),
+        .illegal   (illegal),
         .is_r      (is_r),
         .is_ialu   (is_ialu)
     );
