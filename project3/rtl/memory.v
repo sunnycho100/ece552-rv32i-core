@@ -43,9 +43,9 @@ module memory (
     wire shift_16 = (dmem_mask == 4'b0100) || (dmem_mask == 4'b1100) ||
                     (dmem_mask == 4'b1000);
 
-    // Store alignment: select the low bytes, then move them into position.
-    wire [31:0] store_data = (funct3[1:0] == 2'b00) ? {24'b0, rs2_data[7:0]} :
-                             (funct3[1:0] == 2'b01) ? {16'b0, rs2_data[15:0]} :
+    // Store alignment: sign-extend the low bytes, then move them into position.
+    wire [31:0] store_data = (funct3[1:0] == 2'b00) ? {{24{rs2_data[7]}}, rs2_data[7:0]} :
+                             (funct3[1:0] == 2'b01) ? {{16{rs2_data[15]}}, rs2_data[15:0]} :
                                                       rs2_data;
     wire [31:0] store_stage1 = shift_8 ? {store_data[23:0], 8'b0} : store_data;
     assign dmem_wdata = shift_16 ? {store_stage1[15:0], 16'b0} : store_stage1;
