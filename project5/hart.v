@@ -174,7 +174,6 @@ module hart #(
     wire        id_reads_rs1;
     wire        id_reads_rs2;
     wire        ex_writes_rd;
-    wire        mem_writes_rd;
     wire        id_stall;
     wire        ex_stop;
     wire        flush_front;
@@ -206,6 +205,11 @@ module hart #(
     reg         id_ex_is_branch;
     reg  [2:0]  id_ex_funct3;
     reg         id_ex_illegal_inst;
+    // Whether this instruction really reads each source register. Needed in EX
+    // because U and J format instructions carry immediate bits in the rs1 and
+    // rs2 fields, which must not be allowed to match a forwarding producer.
+    reg         id_ex_reads_rs1;
+    reg         id_ex_reads_rs2;
 
     // EX: ALU, branch/jump decision, and trap checks
     wire        ex_lt;
@@ -223,6 +227,19 @@ module hart #(
     wire        ex_trap;
     wire        ex_halt;
     wire        ex_redirect;
+
+    // EX: operand forwarding. A consumer in EX takes each operand from the
+    // youngest producer still in flight: one slot ahead is in MEM (EX-EX), two
+    // slots ahead is in WB (MEM-EX), three or more has already been covered by
+    // the register file write port bypass back in ID.
+    wire        ex_mem_fwd_valid;
+    wire        mem_wb_fwd_valid;
+    wire        ex_ex_fwd_rs1;
+    wire        ex_ex_fwd_rs2;
+    wire        mem_ex_fwd_rs1;
+    wire        mem_ex_fwd_rs2;
+    wire [31:0] ex_rs1_fwd;
+    wire [31:0] ex_rs2_fwd;
 
     // EX/MEM: address, store operand, result, and memory/writeback controls
     reg         ex_mem_valid;
@@ -375,8 +392,11 @@ module hart #(
     assign id_reads_rs2 = !illegal_inst &&
                          (instfmt[0] || instfmt[2] || instfmt[3]);
     assign ex_writes_rd = id_ex_wen && !ex_trap && !ex_halt;
-    assign mem_writes_rd = ex_mem_wen && !ex_mem_trap && !ex_mem_halt;
 
+    // With forwarding in place, the only dependency the datapath cannot cover
+    // is a load one slot ahead of its consumer: the loaded data does not exist
+    // until the load's own MEM stage. One stall cycle is exactly enough, after
+    // which the load is in WB and MEM-EX forwarding takes over.
     hazard_detection hazards(
         .i_id_valid(if_id_valid),
         .i_rs1_used(id_reads_rs1),
@@ -384,11 +404,9 @@ module hart #(
         .i_rs1(rs1),
         .i_rs2(rs2),
         .i_ex_valid(id_ex_valid),
+        .i_ex_mem_read(id_ex_mem_read),
         .i_ex_wen(ex_writes_rd),
         .i_ex_rd(id_ex_rd),
-        .i_mem_valid(ex_mem_valid),
-        .i_mem_wen(mem_writes_rd),
-        .i_mem_rd(ex_mem_rd),
         .o_stall(id_stall)
     );
 
@@ -423,6 +441,8 @@ module hart #(
             id_ex_is_branch    <= 1'b0;
             id_ex_funct3       <= 3'b0;
             id_ex_illegal_inst <= 1'b0;
+            id_ex_reads_rs1    <= 1'b0;
+            id_ex_reads_rs2    <= 1'b0;
         end
         else begin
             id_ex_valid        <= if_id_valid;
@@ -450,18 +470,52 @@ module hart #(
             id_ex_is_branch    <= instfmt[3];
             id_ex_funct3       <= funct3;
             id_ex_illegal_inst <= illegal_inst;
+            id_ex_reads_rs1    <= id_reads_rs1;
+            id_ex_reads_rs2    <= id_reads_rs2;
         end
     end
 
-    // EX stage: every operand and control comes from ID/EX
-    assign ex_alu_op2 = id_ex_alu_imm ? id_ex_immediate : id_ex_rs2_rdata;
+    // EX stage: controls come from ID/EX, operands come from the forwarding
+    // muxes below rather than straight out of ID/EX.
+
+    // A producer in MEM can hand over its EX result. A load is excluded: its
+    // ex_mem_result holds the computed memory address, not the loaded data, so
+    // it has nothing useful to forward. That case is the load-use hazard and is
+    // covered by the stall in ID instead.
+    assign ex_mem_fwd_valid = ex_mem_valid && ex_mem_wen &&
+                              !ex_mem_trap && !ex_mem_halt &&
+                              (ex_mem_rd != 5'd0) && !ex_mem_mem_read;
+
+    // A producer in WB can hand over its final writeback value, which already
+    // selects loaded data for a load.
+    assign mem_wb_fwd_valid = mem_wb_valid && mem_wb_wen &&
+                              !mem_wb_trap && !mem_wb_halt &&
+                              (mem_wb_rd != 5'd0);
+
+    assign ex_ex_fwd_rs1  = ex_mem_fwd_valid && id_ex_reads_rs1 &&
+                            (id_ex_rs1 == ex_mem_rd);
+    assign ex_ex_fwd_rs2  = ex_mem_fwd_valid && id_ex_reads_rs2 &&
+                            (id_ex_rs2 == ex_mem_rd);
+    assign mem_ex_fwd_rs1 = mem_wb_fwd_valid && id_ex_reads_rs1 &&
+                            (id_ex_rs1 == mem_wb_rd);
+    assign mem_ex_fwd_rs2 = mem_wb_fwd_valid && id_ex_reads_rs2 &&
+                            (id_ex_rs2 == mem_wb_rd);
+
+    // EX-EX wins over MEM-EX: when both match, the MEM stage holds the younger
+    // producer and therefore the architecturally correct value.
+    assign ex_rs1_fwd = ex_ex_fwd_rs1  ? ex_mem_result :
+                        mem_ex_fwd_rs1 ? rd_wdata      : id_ex_rs1_rdata;
+    assign ex_rs2_fwd = ex_ex_fwd_rs2  ? ex_mem_result :
+                        mem_ex_fwd_rs2 ? rd_wdata      : id_ex_rs2_rdata;
+
+    assign ex_alu_op2 = id_ex_alu_imm ? id_ex_immediate : ex_rs2_fwd;
 
     alu alu(
         .i_opsel(id_ex_op_sel),
         .i_sub(id_ex_sub),
         .i_unsigned(id_ex_uns),
         .i_arith(id_ex_arith),
-        .i_op1(id_ex_rs1_rdata),
+        .i_op1(ex_rs1_fwd),
         .i_op2(ex_alu_op2),
         .o_result(ex_alu_result),
         .o_eq(ex_eq),
@@ -530,8 +584,11 @@ module hart #(
             ex_mem_rs1        <= id_ex_rs1;
             ex_mem_rs2        <= id_ex_rs2;
             ex_mem_rd         <= id_ex_rd;
-            ex_mem_rs1_rdata  <= id_ex_rs1_rdata;
-            ex_mem_rs2_rdata  <= id_ex_rs2_rdata;
+            // The forwarded values, not the ID read values. ex_mem_rs2_rdata is
+            // what store_data builds the stored word from, and both are carried
+            // down to the retire interface.
+            ex_mem_rs1_rdata  <= ex_rs1_fwd;
+            ex_mem_rs2_rdata  <= ex_rs2_fwd;
             ex_mem_alu_result <= ex_alu_result;
             ex_mem_result     <= ex_result;
             ex_mem_funct3     <= id_ex_funct3;
