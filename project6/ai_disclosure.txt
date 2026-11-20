@@ -1,0 +1,8 @@
+We did not use generative AI for any part of this assignment, but we used it to generate FDXMW grids for verification of all instruction types.
+Example:
+                      1  2  3  4  5  6  7  8  9  10
+lw   x1, 64(x0)       F  D  X  M  W  .  .  .  .  .
+beq  x1, x0, TGT      .  F  D  D  X  M  W  .  .  .
+addi x6, x0, 66       .  .  F  F  D  .  .  .  .  .      KILLED
+addi x7, x0, 77       .  .  .  .  F  .  .  .  .  .      KILLED
+TGT: addi x8, x0, 88  .  .  .  .  .  F  D  X  M  W
