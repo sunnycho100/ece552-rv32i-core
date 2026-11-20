@@ -160,24 +160,12 @@ module hart #(
     output wire [31:0] o_retire_next_pc
 );
 
-    // IF: the fetch unit and the IF/ID pipeline register.
-    //
-    // imem now answers M cycles after a request and only takes a request when
-    // it says it is ready, so fetch keeps exactly one request in flight:
-    //   pc         address of the next request to send
-    //   if_req_pc  address of the request in flight, which is the PC of the
-    //              word that comes back (and of the word in the fetch buffer)
-    //   if_pending a request is in flight
-    //   if_drop    the request in flight was sent down a path a redirect has
-    //              since abandoned, so its word is thrown away when it arrives
-    // The memory cannot be told to hold a response, so a word that arrives
-    // while ID is stalled is parked in a one-entry fetch buffer. A new request
-    // is only sent when that buffer is guaranteed to be free.
-    reg  [31:0] pc;
-    reg  [31:0] if_req_pc;
-    reg         if_pending;
-    reg         if_drop;
-    reg         if_buf_valid;
+    // IF: one imem request in flight, plus a one-entry buffer for a word that arrives while ID is stalled.
+    reg  [31:0] pc; // address of the next imem request
+    reg  [31:0] if_req_pc; // address of the request in flight, so the PC of the word that comes back
+    reg         if_pending; // a request is in flight
+    reg         if_drop; // the request in flight is on an abandoned path, so drop its word
+    reg         if_buf_valid; // buffer holds a word ID could not take yet
     reg  [31:0] if_buf_inst;
     wire        if_resp;
     wire        if_have;
@@ -222,9 +210,7 @@ module hart #(
     wire        ex_stop;
     wire        flush_front;
     reg         halted;
-    // MEM stall: the instruction in MEM is waiting on dmem. Everything older
-    // than WB freezes, and WB takes a bubble.
-    wire        mem_stall;
+    wire        mem_stall; // MEM is waiting on dmem: IF through MEM freeze and WB gets a bubble
 
     // ID/EX: decoded operands and controls plus retirement
     reg         id_ex_valid;
@@ -348,27 +334,18 @@ module hart #(
 
     ///////////////////////////// IF stage /////////////////////////////
 
-    // IF/ID cannot take a new instruction while ID is interlocked on a load or
-    // the whole front end is frozen behind a MEM stall.
+    // IF/ID holds during a load-use stall or while the pipeline is frozen behind MEM.
     assign if_id_hold = id_stall || mem_stall;
 
-    // A word arriving now belongs to the current path unless it was marked
-    // for dropping. The buffered word, if any, is older and goes first; while
-    // it is held no request is in flight, so the two never coexist.
+    // The buffered word is older than any arriving word, so it goes to ID first.
     assign if_resp = i_imem_valid && if_pending && !if_drop;
     assign if_have = if_buf_valid || if_resp;
     assign if_inst = if_buf_valid ? if_buf_inst : i_imem_rdata;
 
-    // A new request is safe once the fetch buffer will be empty at the end of
-    // this cycle: either IF/ID is taking this cycle's word, or there is no
-    // word to park. The next response is at least one cycle away, so it will
-    // always find a free slot.
+    // Only request when the buffer will be empty after this cycle, so the next word always has a slot.
     assign if_room = !if_id_hold || !if_have;
 
-    // Send the next request when the previous one has completed (or is
-    // completing now), imem is ready, and nothing is redirecting or halting
-    // this cycle. A request is never sent on a flush cycle: pc is about to be
-    // replaced, so the address on the port would be the wrong path.
+    // Request when the last one is done, imem is ready, and pc is not being redirected this cycle.
     assign if_issue = i_imem_ready && (!if_pending || i_imem_valid) &&
                       if_room && !flush_front;
 
@@ -400,9 +377,7 @@ module hart #(
             if_pending <= 1'b0;
     end
 
-    // A flush abandons whatever is in flight. If the word is arriving this
-    // very cycle the flush already discards it; otherwise remember to drop it
-    // when it shows up.
+    // A flush marks a still-in-flight word to be dropped; a word arriving on the flush cycle is already discarded.
     always @(posedge i_clk) begin
         if (i_rst)
             if_drop <= 1'b0;
@@ -423,8 +398,7 @@ module hart #(
         end
     end
 
-    // Stop accepting younger instructions when EBREAK leaves EX. Older
-    // instructions and EBREAK itself still advance to WB before retirement
+    // Stop fetching once EBREAK leaves EX; older instructions and EBREAK itself still drain to WB.
     always @(posedge i_clk) begin
         if (i_rst)
             halted <= 1'b0;
@@ -497,18 +471,17 @@ module hart #(
         .o_immediate(immediate)
     );
 
-    // R/I/S/B instructions read rs1; only R/S/B read rs2 and U/J formats
-    // do not read either register. Invalid encodings do not need operands
+    // R/I/S/B instructions read rs1. Only R/S/B read rs2
+    // U/J formats do not read both. Invalid encodings do not need operands
     assign id_reads_rs1 = !illegal_inst &&
                          (instfmt[0] || instfmt[1] || instfmt[2] || instfmt[3]);
     assign id_reads_rs2 = !illegal_inst &&
                          (instfmt[0] || instfmt[2] || instfmt[3]);
     assign ex_writes_rd = id_ex_wen && !ex_trap && !ex_halt;
 
-    // With forwarding in place, the only dependency the datapath cannot cover
-    // is a load one slot ahead of its consumer: the loaded data does not exist
-    // until the load's own MEM stage. One stall cycle is exactly enough, after
-    // which the load is in WB and MEM-EX forwarding takes over.
+    // problem: load one slot ahead of its consumer
+    // the loaded data does not exist until the load's own MEM stage. 
+    // One stall cycle is needed, then the load is in WB and MEM-EX forward happens.
     hazard_detection hazards(
         .i_id_valid(if_id_valid),
         .i_rs1_used(id_reads_rs1),
@@ -524,16 +497,6 @@ module hart #(
 
  ////////////////////////////// Pipeline register 2: ID/EX/////////////////////////
 
-    // A MEM stall freezes the instruction in EX. It keeps re-latching its
-    // forwarded operands while frozen: if its producer is in WB on the first
-    // stall cycle, that producer retires and WB turns into a bubble, so the
-    // value has to be caught here or it is lost (the copy in ID/EX was read
-    // before the producer wrote back). With one fetch in flight the front end
-    // never packs producer, stalling load/store and consumer back to back, so
-    // Project 6 cannot reach this case; it becomes reachable once Project 7's
-    // caches make fetch fast.
-    // A load-use stall inserts a bubble here while the producer continues through EX/MEM and MEM/WB.
-    // A redirect kills both younger instructions, including one that would otherwise stall in ID
     always @(posedge i_clk) begin
         if (i_rst) begin
             id_ex_valid        <= 1'b0;
@@ -564,6 +527,7 @@ module hart #(
             id_ex_reads_rs1    <= 1'b0;
             id_ex_reads_rs2    <= 1'b0;
         end
+        // Frozen EX keeps its forwarded operands, since a WB producer retires during the stall.
         else if (mem_stall) begin
             id_ex_rs1_rdata    <= ex_rs1_fwd;
             id_ex_rs2_rdata    <= ex_rs2_fwd;
@@ -703,9 +667,7 @@ module hart #(
     assign ex_target_misaligned = ex_pc_src && (ex_next_pc[1:0] != 2'b00);
     assign ex_trap = (id_ex_illegal_inst && !ex_halt) ||
                      ex_data_misaligned || ex_target_misaligned;
-    // A redirect or halt takes effect on the cycle the instruction actually
-    // leaves EX. While MEM is stalled the branch sits in EX, and acting early
-    // would flush and re-steer fetch on every stall cycle.
+    // Redirect and halt fire only on the cycle the instruction leaves EX, not while it waits behind a MEM stall.
     assign ex_redirect = id_ex_valid && ex_pc_src && !ex_trap && !ex_halt &&
                          !mem_stall;
     assign ex_stop = id_ex_valid && ex_halt && !mem_stall;
@@ -765,12 +727,8 @@ module hart #(
     assign mem_load  = ex_mem_mem_read && mem_execution_ok;
     assign mem_store = ex_mem_mem_write && mem_execution_ok;
 
-    // dmem handshake. A request may only go out while dmem is ready.
-    //  - A load is sent once, then waits for dmem to raise valid with its
-    //    word. Only one load is ever in flight, so that valid is unambiguous.
-    //  - A store is finished as soon as dmem accepts it. dmem completes
-    //    requests in order, so any later load is guaranteed to see it, and
-    //    dmem does not raise valid for writes, so there is nothing to wait for.
+    // A load is sent once when dmem is ready, then MEM waits for valid.
+    // A store is done once dmem accepts it, since dmem never raises valid for writes.
     assign o_dmem_ren = mem_load && !mem_issued && i_dmem_ready;
     assign o_dmem_wen = mem_store && i_dmem_ready;
 
@@ -875,8 +833,7 @@ module hart #(
             mem_wb_trap      <= ex_mem_trap;
             mem_wb_halt      <= ex_mem_halt;
             mem_wb_dmem_addr  <= o_dmem_addr;
-            // Not o_dmem_ren/o_dmem_wen: a load's request went out cycles ago,
-            // so the port enable is low by the time it completes here.
+            // Not o_dmem_ren: that was only high on the cycle the load was sent.
             mem_wb_dmem_ren   <= mem_load;
             mem_wb_dmem_wen   <= mem_store;
             mem_wb_dmem_mask  <= o_dmem_mask;
