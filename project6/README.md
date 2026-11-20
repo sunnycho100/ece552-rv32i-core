@@ -1,202 +1,178 @@
-# Project 5: Forwarding and Branch Prediction (built on Project 4 final)
+# Project 6: Multi-Cycle Memory (built on Project 5)
 
-This folder starts from an **unchanged copy of `project4_final/`** (commit
-`7317af4`). Commit `586592d` then adds operand forwarding. For measured timing
-grids that compare Project 4 and Project 5 side by side, see
-[PIPELINE.md](PIPELINE.md). This README covers **exactly what changed and why**.
+This folder starts as an **unchanged copy of `project5/`** (commit `915d184`). Two commits then make the hart work with a memory that takes many cycles:
 
-| File | Changed from Project 4 final? |
+| Commit | Change |
 |---|---|
-| [hart.v](hart.v) | **Yes**: forwarding muxes, two new ID/EX bits, EX/MEM latches forwarded operands, hazard unit rewired |
-| [hazard_detection.v](hazard_detection.v) | **Rewritten**: now detects load-use only |
-| `alu.v`, `rf.v`, `imm.v`, `inst_decode.v` | No |
-| `schematic.pdf`, `rv32i_pipeline.drawio` | Updated for Project 5 (check that it shows both forwarding paths) |
+| `a559456` | Add multi-cycle imem fetch |
+| `08c3420` | Add dmem stall |
+| `6cbbeba` | Shorten comments (no logic change) |
 
-The Project 5 requirements were:
-- EX-EX forwarding,
-- MEM-EX forwarding,
-- branches predicted not taken,
-- an updated schematic.
+To see all Project 6 changes: `git diff 915d184 -- project6/hart.v`. For measured FDXMW grids, see [PIPELINE.md](PIPELINE.md).
+
+| File | Changed from Project 5? |
+|---|---|
+| [hart.v](hart.v) | **Yes**: new ports, fetch unit, dmem handshake, MEM stall |
+| `hazard_detection.v`, `alu.v`, `rf.v`, `imm.v`, `inst_decode.v` | No |
+| `schematic.pdf`, `rv32i_pipeline.drawio` | Not yet. They still show Project 5. |
+| `tb_memory.v` | Not in this folder. Do not submit it. |
+
+The Project 6 requirements are:
+- make the hart work with the multi-cycle imem and dmem (`tb_memory.v`),
+- make a schematic of the cache for Project 7 (not started).
 
 ---
 
-## 1. The problem with Project 4
+## 1. The new memory
 
-Project 4 had no forwarding. A result could only reach a later instruction
-through the register file, after the producer reached WB. So any instruction
-that needed a result from 1 or 2 slots ahead had to wait in ID:
+Both imem and dmem are now `tb_memory.v`. It has these signals:
 
-| Distance | Where the producer is when the consumer reaches EX | P4 cost |
-|---|---|---|
-| 1 | MEM | 2 bubbles |
-| 2 | WB | 1 bubble |
-| ≥ 3 | already written | 0 (RF bypass) |
+| Signal | Meaning |
+|---|---|
+| `ready` | The memory accepts a request in this cycle. After a request, `ready` is low for `INTERVAL - 1` cycles. |
+| `ren` / `wen` | Send a request. Only send it when `ready` is high. |
+| `valid` | Read data is on `rdata`. It comes exactly `LATENCY` cycles after the request. Requests finish in order. |
 
-In both of the first two rows, the value **already exists inside the
-pipeline**: in EX/MEM or in MEM/WB. Forwarding sends it directly to the
-consumer in EX instead of waiting for it to reach the register file.
+Important facts:
+- `valid` is **only for reads**. `tb_memory.v` has `o_wdone` for writes, but `tb.v` does not connect it to the hart. The hart interface comment says that `valid` also marks a finished write. The real memory does not do this.
+- The memory cannot hold a response. If the hart cannot take a word in the cycle it comes, the hart must store it.
+- `tb.v` uses `LATENCY = 4` and `INTERVAL = 2`. Grading can use other values. `LATENCY = 1` does not work in `tb_memory.v` (see its FIXME).
 
 ---
 
 ## 2. Changes and the reason for each
 
-### 2.1 Two forwarding paths into EX: EX-EX and MEM-EX
+### 2.1 New ports
 
-**What** ([hart.v:485-509](hart.v#L485-L509)):
+**What:** The port list is copied from the Project 6 starter `hart.v`. New ports: `i_imem_ready`, `o_imem_ren`, `i_imem_valid`, `i_dmem_ready`, `i_dmem_valid`.
 
-```verilog
-ex_rs1_fwd = ex_ex_fwd_rs1  ? ex_mem_result :   // producer 1 ahead (in MEM)
-             mem_ex_fwd_rs1 ? rd_wdata      :   // producer 2 ahead (in WB)
-                              id_ex_rs1_rdata;  // no forward: value read in ID
-// same for rs2
-```
+### 2.2 Fetch: one request in flight
 
-- **EX-EX** source: `ex_mem_result`. This is the producer's finished EX result
-  (ALU result, `pc+4`, `lui` immediate, or `auipc` value), now held in EX/MEM.
-- **MEM-EX** source: `rd_wdata`. This is the exact value WB is writing to the
-  RF. For a load, it is already the aligned and extended loaded data.
+**What** ([hart.v:163-169](hart.v#L163-L169), [hart.v:337-422](hart.v#L337-L422)):
 
-**Why:** These two paths remove the 2-bubble and 1-bubble stalls for every
-non-load producer.
+| Register | Meaning |
+|---|---|
+| `pc` | Address of the next imem request. |
+| `if_req_pc` | Address of the request in flight. This is the PC of the word that comes back. |
+| `if_pending` | A request is in flight. |
+| `if_drop` | The request in flight is on a path that a redirect abandoned. Its word is discarded. |
+| `if_buf_valid`, `if_buf_inst` | One-entry fetch buffer. It holds a word that ID could not take. |
 
-### 2.2 The rules for when a forward is allowed
+The rules:
+- Send a request when imem is `ready`, the last request is done (or finishes in this cycle), the buffer will be empty after this cycle, and there is no flush in this cycle.
+- A word that arrives goes into IF/ID. If IF/ID holds (load-use stall or MEM stall), the word goes into the buffer.
+- A cycle with no word puts a bubble into IF/ID.
+- On a redirect, `pc` gets the target. If a request is still in flight, `if_drop` is set. The target request goes out when the dropped word returns.
 
-**What:** A producer can forward only if it is valid, has `wen` set, has
-`rd != x0`, and is not trapping or halting (`ex_mem_fwd_valid`,
-`mem_wb_fwd_valid`). EX-EX also requires the producer to **not** be a load
-(`!ex_mem_mem_read`).
+**Why:**
+- The buffer is necessary because the memory cannot hold a word.
+- One request in flight keeps the buffer at one entry. It also has the same shape as the Project 7 cache: send a request, then stall until the data comes.
+- No request goes out on a flush cycle, because `pc` is about to change. That address is on the wrong path.
 
-**Why each part:**
-- `valid` / `wen` / `!trap` / `!halt`: forward only values that will really be
-  written to the RF. A bubble, a store, a branch, or a trapping instruction must
-  not supply a value.
-- `rd != x0`: `x0` is always zero. Forwarding a value written to `x0` would be
-  wrong.
-- `!ex_mem_mem_read`: for a load in MEM, `ex_mem_result` holds the **address**,
-  not the data. The loaded value is not available in time, so this case is
-  handled by a stall instead (2.5).
+**Cost:** about one instruction per imem `LATENCY` cycles (or `INTERVAL`, if it is larger).
 
-### 2.3 Priority: EX-EX wins over MEM-EX
+### 2.3 dmem handshake
 
-**What:** In the mux, the EX-EX check comes first.
+**What** ([hart.v:730-745](hart.v#L730-L745)):
+- **Load:** send the request one time, when dmem is `ready`. `mem_issued` records that it went out. MEM stalls until `valid`.
+- **Store:** the store is done when dmem accepts it (`ready` is high). MEM does not wait for `valid`.
 
-**Why:** If both stages write the same register, as in
-`addi x1,..; addi x1,..; add x2,x1,..`, the instruction in MEM is the **younger**
-producer. It holds the value the program should see.
+**Why:**
+- dmem never sends `valid` for a write. If a store waits for `valid`, the hart stops forever.
+- dmem finishes requests in order. So a later load always sees the store.
+- Only one load is in flight at a time. So each `valid` belongs to the load in MEM.
 
-### 2.4 New ID/EX bits: `id_ex_reads_rs1`, `id_ex_reads_rs2`
+### 2.4 A MEM stall freezes the pipeline
 
-**What:** The `id_reads_rs1/rs2` flags already computed in ID are now latched
-into ID/EX ([hart.v:473](hart.v#L473)), and each forwarding comparator checks
-them.
+**What** ([hart.v:337-338](hart.v#L337-L338), [hart.v:698-699](hart.v#L698-L699), [hart.v:815-818](hart.v#L815-L818)): When `mem_stall` is high, IF/ID, ID/EX, and EX/MEM hold, and WB gets a bubble. Fetch continues: a word in flight goes into the buffer.
 
-**Why:** U-type (`lui`, `auipc`) and J-type (`jal`) instructions keep immediate
-bits where `rs1`/`rs2` would be. Without this check, an immediate that happens
-to equal a producer's `rd` would trigger a false forward and corrupt the
-operand. (For `lui`/`auipc`/`jal` the operand happens to be unused, but this
-gating makes the rule clear and safe.)
+**Why:** The instruction in MEM has not finished. Older instructions can retire. Younger instructions must wait. Because EX/MEM holds, the address, mask, and write data stay constant while MEM waits. The Project 7 cache needs this.
 
-### 2.5 `hazard_detection.v` reduced to a 1-cycle load-use interlock
+### 2.5 Redirect and halt fire when the instruction leaves EX
 
-**What:**
-- Removed the three MEM-stage inputs (`i_mem_valid`, `i_mem_wen`, `i_mem_rd`).
-- Added `i_ex_mem_read`.
-- The unit now stalls **only** when the instruction in EX is a load that writes
-  a real register that the instruction in ID reads.
-- The now-unused `mem_writes_rd` wire was removed from `hart.v`.
+**What** ([hart.v:670-673](hart.v#L670-L673)): `ex_redirect` and `ex_stop` include `!mem_stall`.
 
-**Why:** Forwarding now covers every other dependency. If the old unit had been
-kept, it would still stall on the exact cases forwarding solves, and we would
-gain nothing. The one case forwarding cannot cover is a load directly before
-its consumer:
+**Why:** During a MEM stall, a branch waits in EX. Without the gate, it flushes again and again on each stall cycle. Tests show that both forms give the same results. The gated form is easier to read.
 
-```
-                1  2  3  4  5
-lw   x1,0(x0)   F  D  X  M  W     data exists only at the end of M (cycle 4)
-add  x2,x1,x1   .  F  D  D  X     stall once at cycle 3; at cycle 5 the load
-                                  is in WB and MEM-EX forwards rd_wdata
-```
+### 2.6 The retire record uses `mem_load` / `mem_store`
 
-**One** stall cycle is exactly enough. Stalling again while the load is in MEM
-would waste a cycle. The cost goes from 2 bubbles to 1.
+**What** ([hart.v:836-838](hart.v#L836-L838)): `mem_wb_dmem_ren` and `mem_wb_dmem_wen` latch `mem_load` and `mem_store`, not `o_dmem_ren` and `o_dmem_wen`.
 
-### 2.6 EX/MEM latches the *forwarded* operands, not the ID read values
+**Why:** `o_dmem_ren` is high only in the cycle the load is sent, not in the cycle the load finishes. With `o_dmem_ren`, loads lose their `l[...]` field in the retire trace.
 
-**What** ([hart.v:590-591](hart.v#L590-L591)):
+### 2.7 A frozen EX keeps its forwarded operands
 
-```verilog
-ex_mem_rs1_rdata <= ex_rs1_fwd;   // was id_ex_rs1_rdata
-ex_mem_rs2_rdata <= ex_rs2_fwd;   // was id_ex_rs2_rdata
-```
+**What** ([hart.v:530-534](hart.v#L530-L534)): During a MEM stall, ID/EX latches `ex_rs1_fwd` and `ex_rs2_fwd`.
 
-**Why:** This is the easiest change to miss, and it matters for two reasons:
-1. **Store correctness.** `store_data` in MEM builds the stored word from
-   `ex_mem_rs2_rdata`. In Project 4, the stall guaranteed that value was
-   current. With forwarding, the ID-stage value can be stale. Without this
-   change, `addi x1,x0,5; sw x1,0(x0)` would store the **old** x1.
-2. **Retire trace.** `o_retire_rs1_rdata/rs2_rdata` come from these same
-   latches. The trace has to show the operand the instruction actually used.
+**Why:** A producer can be in WB in the first stall cycle. It then retires, and WB becomes a bubble. The copy in ID/EX was read before the producer wrote back, so it is old. Without this, the consumer uses the old value.
 
-Because the ALU's `i_op1` and `ex_alu_op2` both use the forwarded values,
-everything downstream of the ALU gets the correct operands too: branch
-comparison, `jalr` target, load/store address.
-
-### 2.7 Branch prediction: predict-not-taken (no code change needed)
-
-**What:** Nothing changed. Project 4 already fetches `pc+4` after a branch. A
-branch resolves in EX. If taken, `ex_redirect` loads the target and
-`flush_front` kills the two wrong-path instructions.
-
-**Why no change:** This already meets the predict-not-taken requirement:
-- a not-taken branch costs 0 cycles,
-- a taken branch costs 2.
-
-Forwarding still makes branches faster. A branch whose operand comes from the
-instruction just before it used to cost 4 cycles (2 stall + 2 flush). Now it
-costs 2 (flush only), because EX-EX feeds the comparison.
+**Note:** With one request in flight, Project 6 cannot make this case. A monitor found it 0 times in 352 runs. It is for Project 7: cache hits make fetch fast, and then the case is real.
 
 ---
 
 ## 3. Results
 
-| Situation | Project 4 | Project 5 |
+Measured with `LATENCY = 4`, `INTERVAL = 2` (the `tb.v` default). Project 5 numbers use the old zero-latency testbench.
+
+| Program | Retired | P5 cycles | P5 CPI | P6 cycles | P6 CPI |
+|---|---|---|---|---|---|
+| All 21 basic tests | 1880 | 2004 | 1.07 | 7720 | **4.11** |
+| `06memory` | 47 | 63 | 1.34 | 232 | **4.94** |
+| `factorial_5` | 137 | 207 | 1.51 | 718 | **5.24** |
+| `sort` | 1914 | 2800 | 1.46 | 10185 | **5.32** |
+
+The CPI is about 4 because each fetch takes 4 cycles. Loads and taken branches add more (see PIPELINE.md §4).
+
+The Project 5 optimizations do not help at this latency. Instructions are 4 cycles apart, so a producer has always written the register file before its consumer reads it:
+
+| Event, all 44 test programs | P5 | P6 |
 |---|---|---|
-| RAW distance 1, ALU producer | 2 | **0** |
-| RAW distance 1, load producer | 2 | **1** |
-| RAW distance 2 | 1 | **0** |
-| RAW distance ≥ 3 | 0 | 0 |
-| Store-data dependency, ALU producer | 2 | **0** |
-| Taken branch / `jal` | 2 | 2 |
-| Branch / `jalr` with operand at distance 1 | 4 | **2** |
-| Branch with operand from a load at distance 1 | 4 | **3** |
+| EX-EX forward used | 8111 | **0** |
+| MEM-EX forward used | 3168 | **0** |
+| Load-use stall | 323 | **0** |
 
-| Program | P4 CPI | P5 CPI |
+At imem `LATENCY = 2`, instructions are only 2 cycles apart. Then MEM-EX forwarding (8418 times) and the load-use stall (195 times) are used again. At imem `LATENCY` 3 or more, all three counts are 0.
+
+**Cycle limit:** `tb.v` stops a program after 40000 cycles. `sort` is the longest program. It needs 37305 cycles at `LATENCY = 16` on both memories. Above about 16, `sort` can time out. See PIPELINE.md §5.
+
+---
+
+## 4. Verification
+
+| Check | Result |
+|---|---|
+| Method | Run each program on the Project 5 hart with the old zero-latency testbench. That trace is the reference. Run the same program on the Project 6 hart with `tb_memory.v`. The retire traces must be identical, line for line. |
+| Programs | 44: the 25 course tests, 3 directed hazard tests, 16 random programs |
+| Memory timings | 24: `LATENCY` 2 to 16, `INTERVAL` 1 to 16, imem and dmem set differently in some |
+| Runs | **1056 of 1056 pass** |
+| Memory rules | A checker in the testbench looks for a request when not `ready`, `ren` and `wen` together, and bad addresses. 0 found. |
+| `ece552 validate -w *.v` | Pass |
+
+We also broke each new part of the design on purpose. Then we ran the tests again (`LATENCY = 4`, `INTERVAL = 2`, 43 programs). A good test suite must fail:
+
+| Part broken on purpose | Programs that fail | Result |
 |---|---|---|
-| `hazards.asm` | 1.90 (137 cycles) | **1.38** (99 cycles) |
-| 4-iteration loop | 2.19 | **1.63** |
-| 5-deep dependency chain | 3.00 | **1.67** |
-| No hazards (control) | 1.80 | 1.80 |
+| Retire record uses `o_dmem_ren` | 23 | Caught |
+| No fetch buffer | 23 | Caught |
+| No buffer check before a request | 23 | Caught |
+| EX/MEM does not hold during a MEM stall | 23 | Caught |
+| A store waits for `valid` | 23 (hart stops) | Caught |
+| A redirected word is not dropped | 36 | Caught |
+| Redirect not gated by `mem_stall` | 0 | Both forms are correct (§2.5) |
+| No operand capture in a frozen EX | 0 | Cannot occur in Project 6 (§2.7) |
 
-Verification (details in PIPELINE.md §6): the Project 4 and Project 5 retire
-traces are byte-identical on 21 programs. That shows forwarding changed only the
-timing, not the results. The Project 5 traces also match the Project 3
-single-cycle reference on 18/18 programs.
+No test files are in `project6/`. This folder holds submission sources only.
 
-## 4. Likely code-review questions
+---
 
-- **Why is `rd_wdata` the MEM-EX source and not `mem_wb_result`?** Because
-  `rd_wdata` already selects between load data and the ALU result. So a load in
-  WB forwards its loaded value.
-- **Why can't a load use EX-EX?** In MEM, `ex_mem_result` holds the address,
-  not the data. So we stall once and use MEM-EX.
-- **Is the RF bypass still needed?** Yes. Distance 3 means the consumer is in
-  **ID**, not EX, when the producer is in WB. Forwarding only feeds EX. Setting
-  `BYPASS_EN=0` breaks distance-3 dependencies (this was verified).
-- **Why EX-EX before MEM-EX?** The instruction in MEM is the younger producer,
-  so its value is the one the program should see.
-- **Why change the EX/MEM latches?** For store data and the retire trace (2.6).
+## 5. Likely code-review questions
+
+- **Why do stores not wait for `valid`?** dmem sends `valid` only for reads. In-order completion makes sure that a later load sees the store.
+- **Why only one fetch in flight?** It is simple. The buffer needs only one entry. It also has the same shape as the Project 7 cache interface.
+- **Why is there a fetch buffer?** The memory cannot hold a word. When ID stalls, the word that comes in that cycle must go somewhere.
+- **What happens to a fetch in flight on a taken branch?** `if_drop` marks it. Its word is discarded when it comes back. Then the target request goes out.
+- **Why keep forwarding and the load-use interlock if they never fire?** They fire when imem `LATENCY` is 2. In Project 7, cache hits make them important again.
 - **What is still not optimal?**
-  - `jal` could be resolved in ID, saving 1 cycle.
-  - Traps still do not flush younger instructions.
-  - Load-use could be 0 cycles by forwarding `read_data` directly, since dmem is
-    combinational. That would make a long combinational path.
+  - Only one fetch in flight. More requests in flight could bring CPI close to `INTERVAL`.
+  - A taken branch waits for the dropped word before it sends the target request. This loses about 2 cycles.
+  - During a MEM stall, IF/ID does not take a word, even when it is empty. So a word waits in the buffer.
