@@ -2,8 +2,7 @@
 
 module cache #(
     parameter VICTIM   = 1, // 1: keep evicted lines in the line buffer
-    parameter PREFETCH = 1, // 1: fetch the next line into the line buffer
-    parameter PB       = 3  // line buffer has 1 << PB lines (8)
+    parameter PREFETCH = 1  // 1: fetch the next line into the line buffer
 ) (
     // Global clock.
     input  wire        i_clk,
@@ -121,11 +120,11 @@ module cache #(
 
 /////////////////////////////LINE BUFFER/////////////////////////////
     // Shared fully associative buffer for victim and prefetched lines, FIFO replacement
-    localparam NB = 1 << PB;
+    localparam NB = 8;                          //buffer lines (limit is 16)
     reg [27:0]   buf_line  [NB - 1:0];          //line address = {tag, set}
     reg [31:0]   buf_data  [NB - 1:0][D - 1:0];
     reg [NB-1:0] buf_valid;
-    reg [PB-1:0] buf_ptr;                       //next entry to fill
+    reg [2:0]    buf_ptr;                       //next entry to fill
 
     // Next line prefetch state
     reg        pf_req;                          //a prefetch waits to start
@@ -139,23 +138,22 @@ module cache #(
     wire [T-1:0] pf_tag   = pf_line[27:S];
 
     // Lines are in the main cache or in the buffer, never in both
-    reg          buf_hit;
-    reg [PB-1:0] buf_idx;
-    reg          pf_in_buf;
-    integer i, j;
-    always @(*) begin
-        buf_hit = 0;
-        buf_idx = 0;
-        pf_in_buf = 0;
-        for (i = 0; i < NB; i = i + 1) begin
-            if (buf_valid[i] && buf_line[i] == req_line) begin
-                buf_hit = 1;
-                buf_idx = i;
-            end
-            if (buf_valid[i] && buf_line[i] == pf_line)
-                pf_in_buf = 1;
+    wire [NB-1:0] buf_match;                    //request line matches entry
+    wire [NB-1:0] pf_match;                     //prefetch line matches entry
+    genvar g;
+    generate
+        for (g = 0; g < NB; g = g + 1) begin : buf_cmp
+            assign buf_match[g] = buf_valid[g] && buf_line[g] == req_line;
+            assign pf_match[g]  = buf_valid[g] && buf_line[g] == pf_line;
         end
-    end
+    endgenerate
+
+    wire buf_hit   = |buf_match;
+    wire pf_in_buf = |pf_match;
+    // At most one entry matches, so OR the entry numbers to encode it
+    wire [2:0] buf_idx = {|buf_match[7:4],
+                          |{buf_match[7:6], buf_match[3:2]},
+                          |{buf_match[7], buf_match[5], buf_match[3], buf_match[1]}};
 
     wire pf_in_main = (valid[0][pf_set] && tags0[pf_set] == pf_tag) ||
                       (valid[1][pf_set] && tags1[pf_set] == pf_tag);
@@ -163,6 +161,10 @@ module cache #(
     // Evicted line, read before the edge that replaces it
     wire [T-1:0] vic_tag = victim_way ? tags1[req_set] : tags0[req_set];
     wire         vic_valid = valid[victim_way][req_set];
+    wire [31:0]  vic_w0 = victim_way ? datas1[req_set][0] : datas0[req_set][0];
+    wire [31:0]  vic_w1 = victim_way ? datas1[req_set][1] : datas0[req_set][1];
+    wire [31:0]  vic_w2 = victim_way ? datas1[req_set][2] : datas0[req_set][2];
+    wire [31:0]  vic_w3 = victim_way ? datas1[req_set][3] : datas0[req_set][3];
 
     //allocate cache on r/w miss
     reg all_way;
@@ -218,6 +220,8 @@ module cache #(
     wire swap        = want && !pf_busy && buf_hit;
     wire start_fetch = want && !pf_busy && !buf_hit;
     wire fetch_ren   = start_fetch && !has_pending && port_ready;
+    // A swapped in write finishes in MEM_WRITE
+    wire [1:0] miss_next = start_fetch ? FETCH : !swap ? WAIT_PF : is_wr ? MEM_WRITE : IDLE;
 
     // Prefetch starts only when idle, and uses the port only when nothing else needs it
     wire pf_start = PREFETCH && pf_req && !pf_busy && state == IDLE && !miss;
@@ -267,24 +271,18 @@ module cache #(
         o_mem_ren = fetch_ren || pf_issue;
         o_mem_wen = dequeue || direct_write;
 
-        // Shared miss decision for IDLE and WAIT_PF; a swapped in write finishes in MEM_WRITE
-        if (start_fetch)
-            nextState = FETCH;
-        else if (swap)
-            nextState = is_wr ? MEM_WRITE : IDLE;
-        else if (want)
-            nextState = WAIT_PF;
-
         case(state)
         //**Read hit satisfies combinationally through defaults
 
             IDLE: begin
                 o_busy = miss || (write_hit && !store_ready);
-                if (!want && o_busy)
-                    nextState = MEM_WRITE;
+                nextState = want ? miss_next : o_busy ? MEM_WRITE : IDLE;
             end
 
-            WAIT_PF: o_busy = 1;
+            WAIT_PF: begin
+                o_busy = 1;
+                nextState = miss_next;
+            end
 
             FETCH: begin
                 //get req data from mem
@@ -348,8 +346,10 @@ module cache #(
                 valid[victim_way][req_set] <= 0; //partially overwritten line cannot hit
                 if(VICTIM && vic_valid) begin
                     buf_line[buf_ptr] <= {vic_tag, req_set};
-                    for(j = 0; j < D; j = j + 1)
-                        buf_data[buf_ptr][j] <= victim_way ? datas1[req_set][j] : datas0[req_set][j];
+                    buf_data[buf_ptr][0] <= vic_w0;
+                    buf_data[buf_ptr][1] <= vic_w1;
+                    buf_data[buf_ptr][2] <= vic_w2;
+                    buf_data[buf_ptr][3] <= vic_w3;
                     buf_valid[buf_ptr] <= 1;
                     buf_ptr <= buf_ptr + 1'b1;
                 end
@@ -357,17 +357,24 @@ module cache #(
 
             //miss in main, hit in buffer: swap the buffer line with the evicted line in one cycle
             if(swap) begin
-                for(j = 0; j < D; j = j + 1) begin
-                    if(victim_way)
-                        datas1[req_set][j] <= buf_data[buf_idx][j];
-                    else
-                        datas0[req_set][j] <= buf_data[buf_idx][j];
-                    buf_data[buf_idx][j] <= victim_way ? datas1[req_set][j] : datas0[req_set][j];
-                end
-                if(victim_way)
+                if(victim_way) begin
+                    datas1[req_set][0] <= buf_data[buf_idx][0];
+                    datas1[req_set][1] <= buf_data[buf_idx][1];
+                    datas1[req_set][2] <= buf_data[buf_idx][2];
+                    datas1[req_set][3] <= buf_data[buf_idx][3];
                     tags1[req_set] <= req_tag;
-                else
+                end
+                else begin
+                    datas0[req_set][0] <= buf_data[buf_idx][0];
+                    datas0[req_set][1] <= buf_data[buf_idx][1];
+                    datas0[req_set][2] <= buf_data[buf_idx][2];
+                    datas0[req_set][3] <= buf_data[buf_idx][3];
                     tags0[req_set] <= req_tag;
+                end
+                buf_data[buf_idx][0] <= vic_w0;
+                buf_data[buf_idx][1] <= vic_w1;
+                buf_data[buf_idx][2] <= vic_w2;
+                buf_data[buf_idx][3] <= vic_w3;
                 valid[victim_way][req_set] <= 1;
                 nmru[req_set] <= ~victim_way;
                 buf_line[buf_idx] <= {vic_tag, req_set};
