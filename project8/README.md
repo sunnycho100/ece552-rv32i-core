@@ -13,9 +13,12 @@ Both optimizations are behind parameters, so each one can be measured alone:
 |---|---|---|
 | `VICTIM` | 1 | Keep lines evicted from the main cache in the line buffer |
 | `PREFETCH` | 1 | When line X enters the main cache, fetch line X+1 into the line buffer |
-| `PB` | 3 | The line buffer has `1 << PB` = 8 lines (limit: 16 extra lines per cache) |
+
+The line buffer has a fixed size of 8 lines (limit: 16 extra lines per cache).
 
 With `VICTIM = 0` and `PREFETCH = 0`, the cache has the same cycle count as Project 7 on every test.
+
+**To switch versions for Gradescope**, change the two defaults at the top of `cache.v` before upload: `VICTIM = 0, PREFETCH = 0` gives the Project 7 behavior, and `1, 1` gives the full Project 8 cache. No other file changes.
 
 ---
 
@@ -27,7 +30,7 @@ With `VICTIM = 0` and `PREFETCH = 0`, the cache has the same cycle count as Proj
 
 | # | Change | Why |
 |---|--------|-----|
-| 1 | New shared line buffer: 8 lines, fully associative, FIFO replacement (`buf_line`, `buf_data`, `buf_valid`, `buf_ptr`). A combinational lookup gives `buf_hit` and `buf_idx`. | One structure holds both victim lines and prefetched lines. A line is in the main cache or in the buffer, never in both. |
+| 1 | New shared line buffer: 8 lines, fully associative, FIFO replacement (`buf_line`, `buf_data`, `buf_valid`, `buf_ptr`). A `generate` loop compares every entry (`buf_match`), and a fixed 8-to-3 encoder gives `buf_idx`. | One structure holds both victim lines and prefetched lines. A line is in the main cache or in the buffer, never in both. |
 | 2 | **Victim insert:** when a miss starts a refill (`start_fetch`), the evicted line is copied into `buf[buf_ptr]`. | The cache is write-through, so every evicted line is clean. No write-back logic is necessary. |
 | 3 | **Swap:** a main-cache miss that hits the buffer swaps the two lines in one clock (`swap`). A read goes back to IDLE. A write goes to MEM_WRITE to apply the store. | A buffer hit costs 1 busy cycle instead of a ~12-cycle refill. |
 | 4 | **Next-line prefetch:** when line X enters the main cache (refill done or swap), `pf_req` is set for line X+1. The prefetch starts in IDLE. It is dropped if X+1 is already in the main cache or in the buffer. It reads 4 words into `buf[buf_ptr]` in the background (`pf_busy`, `pf_issued`, `pf_word`). The CPU is not stalled. | Sequential code and streaming data find the next line ready. |
@@ -113,6 +116,7 @@ Total cycles over all 27 programs at other memory timings (Project 7 → Project
 
 ## 4. Verification
 
+- `ece552 validate -w *.v` (the same rule checker Gradescope runs) passes with no messages. The code uses no `for` loops in `always` blocks and no `if`/`else` in combinational blocks.
 - The retire traces of all 27 programs (21 basic tests, `sort`, `exhaustive_nobranch`, `factorial_2`, `factorial_5`, `st_evict`, `st_random`) are identical to Project 7 in every on/off configuration.
 - The traces also match Project 7 at memory LATENCY/INTERVAL 2/2, 3/2, 4/4, 5/2, 6/3 and 8/4.
 - The course `cache_tb.sv` returns the same data as the Project 7 cache for all ~400 accesses.
