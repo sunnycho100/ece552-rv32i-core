@@ -3,7 +3,8 @@
 module hart #(
     // After reset, the program counter (PC) should be initialized to this
     // address and start executing instructions from there.
-    parameter RESET_ADDR = 32'h00000000
+    parameter RESET_ADDR = 32'h00000000,
+    parameter BTB = 1
 ) (
     // Global clock.
     input  wire        i_clk,
@@ -175,6 +176,11 @@ module hart #(
     wire [31:0] icache_addr;
     wire [31:0] icache_word;
     wire        if_available;
+    wire [31:0] if_next_pc;
+    wire        if_pred_taken;
+    wire [31:0] if_pred_target;
+    reg         if_id_pred_taken;
+    reg  [31:0] if_id_pred_target;
 
     // ID: combinational decoder and register-file read signals
     wire sub;
@@ -236,6 +242,8 @@ module hart #(
     reg         id_ex_is_branch;
     reg  [2:0]  id_ex_funct3;
     reg         id_ex_illegal_inst;
+    reg         id_ex_pred_taken;
+    reg  [31:0] id_ex_pred_target;
     // Whether this instruction really reads each source register, Needed in EX
     // because U and J format instructions carry immediate bits in the rs1 and
     // rs2 fields, which must not be allowed to match a forwarding producer
@@ -258,6 +266,7 @@ module hart #(
     wire        ex_trap;
     wire        ex_halt;
     wire        ex_redirect;
+    wire        ex_mispredict;
 
     // EX: forwarding; A consumer in EX takes each operand from the
     // youngest producer still in the pipeline, one slot ahead is in MEM (EX-EX), two
@@ -337,8 +346,77 @@ module hart #(
     wire [31:0] rd_wdata;
     wire        rd_write_enable;
 
-    // Fetch the EX target immediately. An older refill retains its own address
+    // Fully associative BTB for conditional branches and JAL. Allocate on a
+    // taken miss, replacing entries in insertion order. JALR always resolves in EX.
+    genvar entry, target_bit;
+    generate
+        if (BTB != 0) begin : branch_predictor
+            reg [15:0] btb_valid;
+            reg [29:0] btb_pc [0:15];
+            reg [31:0] btb_target [0:15];
+            reg [1:0]  btb_counter [0:15];
+            reg [3:0]  btb_next_entry;
+            wire [15:0] if_taken;
+            wire [15:0] ex_match;
+            wire        ex_train;
+            wire        ex_allocate;
+
+            // shoudl we teach the table from the instr in X?
+            assign ex_train = id_ex_valid && !mem_stall && !ex_trap &&
+                              (id_ex_is_branch || (id_ex_jmp && !id_ex_jmp_r));
+            assign ex_allocate = ex_train && ex_pc_src && !(|ex_match); // add a new entry
+
+            for (entry = 0; entry < 16; entry = entry + 1) begin : entries
+                assign if_taken[entry] = btb_valid[entry] && btb_counter[entry][1] &&
+                                         (btb_pc[entry] == fetch_pc[31:2]);
+                assign ex_match[entry] = btb_valid[entry] &&
+                                         (btb_pc[entry] == id_ex_pc[31:2]);
+
+                always @(posedge i_clk) begin
+                    if (i_rst)
+                        btb_valid[entry] <= 1'b0;
+                    else if (ex_allocate && btb_next_entry == entry) begin
+                        btb_valid[entry]   <= 1'b1;
+                        btb_pc[entry]      <= id_ex_pc[31:2];
+                        btb_target[entry]  <= ex_pc_relative;
+                        btb_counter[entry] <= 2'b10;
+                    end
+                    else if (ex_train && ex_match[entry]) begin
+                        if (ex_pc_src && btb_counter[entry] != 2'b11)
+                            btb_counter[entry] <= btb_counter[entry] + 2'd1;
+                        else if (!ex_pc_src && btb_counter[entry] != 2'b00)
+                            btb_counter[entry] <= btb_counter[entry] - 2'd1;
+                    end
+                end
+            end
+
+            // Tags are unique, so at most one entry supplies the target.
+            for (target_bit = 0; target_bit < 32; target_bit = target_bit + 1) begin : target_mux
+                wire [15:0] selected;
+                for (entry = 0; entry < 16; entry = entry + 1) begin : ways
+                    assign selected[entry] = if_taken[entry] && btb_target[entry][target_bit];
+                end
+                assign if_pred_target[target_bit] = |selected;
+            end
+
+            always @(posedge i_clk) begin
+                if (i_rst)
+                    btb_next_entry <= 4'b0;
+                else if (ex_allocate)
+                    btb_next_entry <= btb_next_entry + 4'd1;
+            end
+
+            assign if_pred_taken = |if_taken;
+        end
+        else begin : no_branch_predictor
+            assign if_pred_taken  = 1'b0;
+            assign if_pred_target = 32'b0;
+        end
+    endgenerate
+
+    // Fetch the resolved PC immediately. An older refill retains its own address
     assign fetch_pc = ex_redirect ? ex_next_pc : pc;
+    assign if_next_pc = if_pred_taken ? if_pred_target : fetch_pc + 32'd4;
     assign icache_addr = if_pending ? if_pending_pc : fetch_pc;
     assign icache_ren = ~if_pending && ~mem_stall && ~stop_fetch && ~i_rst;
     assign if_available = ~icache_busy &&
@@ -358,7 +436,7 @@ module hart #(
         if (i_rst)
             pc <= RESET_ADDR;
         else if (~mem_stall && ~stop_fetch && if_available)
-            pc <= fetch_pc + 32'd4;
+            pc <= if_next_pc;
         else if (ex_redirect)
             pc <= ex_next_pc;
     end
@@ -389,12 +467,16 @@ module hart #(
             if_id_valid <= 1'b0;
             if_id_pc    <= 32'b0;
             if_id_inst  <= 32'h00000013;
+            if_id_pred_taken  <= 1'b0;
+            if_id_pred_target <= 32'b0;
         end
         else if (~mem_stall) begin
             if_id_valid <= if_available;
             if (if_available) begin
                 if_id_pc   <= fetch_pc;
                 if_id_inst <= icache_word;
+                if_id_pred_taken  <= if_pred_taken;
+                if_id_pred_target <= if_pred_target;
             end
         end
     end
@@ -481,6 +563,8 @@ module hart #(
             id_ex_is_branch    <= 1'b0;
             id_ex_funct3       <= 3'b0;
             id_ex_illegal_inst <= 1'b0;
+            id_ex_pred_taken   <= 1'b0;
+            id_ex_pred_target  <= 32'b0;
             id_ex_reads_rs1    <= 1'b0;
             id_ex_reads_rs2    <= 1'b0;
         end
@@ -516,6 +600,8 @@ module hart #(
             id_ex_is_branch    <= instfmt[3];
             id_ex_funct3       <= funct3;
             id_ex_illegal_inst <= illegal_inst;
+            id_ex_pred_taken   <= if_id_pred_taken;
+            id_ex_pred_target  <= if_id_pred_target;
             id_ex_reads_rs1    <= id_reads_rs1;
             id_ex_reads_rs2    <= id_reads_rs2;
         end
@@ -593,7 +679,11 @@ module hart #(
     assign ex_target_misaligned = ex_pc_src && (ex_next_pc[1:0] != 2'b00);
     assign ex_trap = (id_ex_illegal_inst && !ex_halt) ||
                      ex_data_misaligned || ex_target_misaligned;
-    assign ex_redirect = id_ex_valid && !mem_stall && ex_pc_src && !ex_trap && !ex_halt;
+    assign ex_mispredict = (BTB == 0 || id_ex_jmp_r) ? ex_pc_src :
+                           (id_ex_pred_taken != ex_pc_src) ||
+                           (id_ex_pred_taken && ex_pc_src &&
+                            id_ex_pred_target != ex_pc_relative);
+    assign ex_redirect = id_ex_valid && !mem_stall && ex_mispredict && !ex_trap && !ex_halt;
     assign ex_stop = id_ex_valid && ex_halt && !mem_stall;
     assign stop_fetch = ex_stop || halted;
 
